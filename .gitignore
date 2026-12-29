@@ -1,0 +1,26 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Virtual environments and secrets
+.venv/
+venv/
+env/
+.env
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated scan outputs
+acds_audit_log*.csv
+trace_*.csv
+
+# Academic and private files
+*.docx
+*.pptx
+*.pdf
+*.png
+*.jpg
