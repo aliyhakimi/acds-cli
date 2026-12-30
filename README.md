@@ -6,6 +6,7 @@ A 5-layer Python command-line tool that detects covert in-browser cryptocurrency
 **Programme:** Bachelor of Information Technology (Hons.) in Computer System Security
 **Institution:** Universiti Kuala Lumpur Malaysian Institute of Information Technology (UniKL MIIT)
 **Date:** December 2026 (Final Year Project)
+**Version:** 3.1
 
 ## Detection architecture and scoring
 
@@ -19,6 +20,8 @@ A 5-layer Python command-line tool that detects covert in-browser cryptocurrency
 | 5. WebSocket Stratum Inspection | Structured JSON-RPC method matching | See below | +4 |
 
 **Layer 5 matching.** The 11 listed methods are `mining.subscribe`, `mining.authorize`, `mining.submit`, `mining.notify`, `mining.set_difficulty`, `login`, `job`, `submit`, `getjob`, `auth` and `authed`. Any method starting with `mining.` matches directly. The generic names match only when the message has pool parameter keys (`pass`, `agent`, `job_id`, `nonce`, `result`, `algo`, `blob`, `target`) or the WebSocket URL has a pool hint (`pool`, `stratum`, `xmr`, `monero`, `coinhive`, `cryptonight`, `webminer`).
+
+**CPU rules (`--cpu-rule`, new in v3.1).** The Layer 4 row above is the default `v3` rule. `persistent` needs at least 2 samples over threshold in each of at least 2 windows. `corroborated` is `persistent`, but CPU load earns +2 only when another signal is present (static hit, WebAssembly, Worker, Stratum or undecodable WebSocket frames). CPU load alone earns +1. Both new rules need `--windows 2` or more; with one window they use the `v3` CPU test.
 
 ### Verdicts
 
@@ -40,6 +43,9 @@ python acds.py https://example.com --no-prompt
 # Batch, 3 windows of 10 s each
 python acds.py --batch targets.example.csv --duration 10 --windows 3 --run-id run_01
 
+# v3.1 settings used in the final evaluation
+python acds.py --batch targets.example.csv --duration 10 --windows 3 --warmup 5 --cpu-rule corroborated --no-prompt
+
 # Ablation example: disable the CPU layer
 python acds.py --url https://example.com --ablation no_cpu --no-prompt
 ```
@@ -60,17 +66,25 @@ The second entry in `targets.example.csv` is a placeholder for your own local la
 | `--ablation MODE` | `full` | `full`, `static_only`, `no_static`, `dynamic_only`, `no_hooks`, `no_cpu`, `no_stratum` |
 | `--repeat N` | `1` | Consecutive scans per URL |
 | `--run-id ID` | `run_01` | Batch identifier written to the CSV |
-| `--output FILE`, `--export-log FILE` | `acds_audit_log_v3.csv` | Audit CSV path (relative paths resolve to the script folder) |
+| `--output FILE`, `--export-log FILE` | `acds_audit_log_v31.csv` | Audit CSV path (relative paths resolve to the script folder) |
 | `--trace-csv FILE` | off | Per-second CPU/heap trace CSV |
+| `--warmup N` | `0` | Seconds to wait after page load before CPU sampling |
+| `--cpu-rule RULE` | `v3` | `v3`, `persistent` or `corroborated` |
 | `--no-prompt` | off | Do not pause for Enter before detailed results |
 
 `dynamic_only` behaves the same as `no_static`. Run with no URL and no `--batch` for interactive mode.
 
 ## Output
 
-- **Audit log** (`acds_audit_log_v3.csv`): 35-column forensic record per scan.
+- **Audit log** (`acds_audit_log_v31.csv`): 38-column forensic record per scan.
 - **Trace log** (`--trace-csv`): optional 10-column per-second record. Name it `trace_*.csv` so Git ignores it.
 - `psutil` is optional. It is used only for the process-tree RAM (RSS) metric.
+
+## What changed in v3.1
+
+- A missing page (HTTP 404 and other errors) is logged as `ERROR`, not `SAFE`. HTTP 401, 403 and 429 are recorded, because the site may have served a bot wall.
+- New `--warmup` and `--cpu-rule` options. Without them, scoring is the same as v3.
+- The audit log has 3 new columns: HTTP status, warm-up and CPU rule.
 
 ## Ethical and responsible testing
 

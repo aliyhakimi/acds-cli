@@ -19,7 +19,7 @@ except ImportError:
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-DEFAULT_CSV_FILE = "acds_audit_log_v3.csv"
+DEFAULT_CSV_FILE = "acds_audit_log_v31.csv"
 CSV_HEADERS = [
     # Original 19 baseline columns
     "Timestamp", "Target URL", "Label", "Mode", "Final Verdict", "Threat Type",
@@ -35,6 +35,8 @@ CSV_HEADERS = [
     "L4 CPU Score", "L5 Stratum Score",
     "JS Heap Start (MB)", "JS Heap End (MB)",
     "Stratum Methods", "Stratum Frame Count",
+    # v3.1 columns (36-38)
+    "HTTP Status", "Warmup (s)", "CPU Rule",
 ]
 
 TRACE_HEADERS = [
@@ -56,6 +58,18 @@ NAV_TIMEOUT_MS = 45000
 W_WASM, W_WORKER, W_CPU, W_STATIC, W_STRATUM = 1, 1, 2, 2, 4
 INFECTED_SCORE = 4
 SUSPICIOUS_SCORE = 2
+
+# v3.1 CPU rules (choose with --cpu-rule):
+#   v3           - original rule: >= 4 breaches in one window, OR >= 2 breaches in >= 2 windows
+#   persistent   - >= 2 breaches in >= 2 windows (falls back to the v3 rule when only 1 window is used)
+#   corroborated - persistent, and CPU earns its full +2 only when a second signal is present
+#                  (static hit, Wasm, Worker, Stratum, or opaque WebSocket frames); CPU alone earns +1
+CPU_RULE_CHOICES = ["v3", "persistent", "corroborated"]
+W_CPU_ALONE = 1
+
+# 401/403/429 usually mean a bot wall: the page that rendered is still analysed, and the
+# status is logged. Any other status >= 400 means the target page does not exist, so it is an ERROR.
+BLOCKED_STATUSES = {401, 403, 429}
 
 ABLATION_CHOICES = [
     "full", "static_only", "no_static", "dynamic_only",
@@ -117,6 +131,7 @@ class ScanState:
     js_heap_start_mb: float = 0.0
     js_heap_end_mb: float = 0.0
     opaque_ws_count: int = 0
+    http_status: int = 0
     window_cpu_breaches: list = field(default_factory=list)
 
 
@@ -144,7 +159,7 @@ def print_ascii_banner():
    ██╔══██║██║     ██║  ██║╚════██║    ██║     ██║     ██║
    ██║  ██║╚██████╗██████╔╝███████║    ╚██████╗███████╗██║
    ╚═╝  ╚═╝ ╚═════╝╚═════╝ ╚══════╝     ╚═════╝╚══════╝╚═╝{CLR_RESET}
-   {CLR_FAINT}Anti-Cryptojacking Detection System Framework (v3){CLR_RESET}
+   {CLR_FAINT}Anti-Cryptojacking Detection System Framework (v3.1){CLR_RESET}
     """)
 
 
@@ -194,6 +209,8 @@ def generate_terminal_bar(value, max_expected=0.5, bar_length=20):
 
 def describe_error(exc):
     msg = str(exc)
+    if isinstance(exc, TargetHTTPError):
+        return msg
     if "ERR_NAME_NOT_RESOLVED" in msg:
         return "DNS failure: domain could not be resolved (net::ERR_NAME_NOT_RESOLVED)"
     if "ERR_CONNECTION_REFUSED" in msg:
@@ -203,6 +220,18 @@ def describe_error(exc):
     if "Timeout" in msg:
         return "Navigation timed out"
     return msg.splitlines()[0][:200] if msg else exc.__class__.__name__
+
+
+class TargetHTTPError(Exception):
+    """The target answered with an HTTP error, so there is no page to judge."""
+
+
+def check_http_status(status, state):
+    state.http_status = status
+    if status in BLOCKED_STATUSES:
+        print(f"    {CLR_YELLOW}[!] HTTP {status}: possible bot wall; analysing the page that was served.{CLR_RESET}")
+    elif status >= 400:
+        raise TargetHTTPError(f"HTTP {status}: target page not available")
 
 
 def resolve_script_url(base_url, src):
@@ -220,12 +249,17 @@ def resolve_script_url(base_url, src):
 # --------------------------------------------------------------------------- #
 # Layer 1: Static source scanning
 # --------------------------------------------------------------------------- #
-async def run_static_source_scanning(request_ctx, url, state):
+async def run_static_source_scanning(request_ctx, url, state, strict=False):
     print(f"  {CLR_CYAN}[Layer 1/5] STATIC SOURCE SCANNING{CLR_RESET}")
     try:
         resp = await request_ctx.get(url, timeout=20000)
         html = (await resp.text())[:MAX_SCRIPT_BYTES]
+        check_http_status(resp.status, state)
+    except TargetHTTPError:
+        raise
     except Exception as exc:
+        if strict:
+            raise
         print(f"    {CLR_YELLOW}[!] Static fetch skipped: {describe_error(exc)}{CLR_RESET}\n")
         return
 
@@ -241,7 +275,8 @@ async def run_static_source_scanning(request_ctx, url, state):
         seen_urls.add(full)
         try:
             r = await request_ctx.get(full, timeout=10000)
-            corpus[full] = (await r.text())[:MAX_SCRIPT_BYTES]
+            if r.ok:  # an error page is not the script
+                corpus[full] = (await r.text())[:MAX_SCRIPT_BYTES]
         except Exception:
             continue
 
@@ -384,7 +419,7 @@ def tool_overhead():
 # --------------------------------------------------------------------------- #
 # Verdict engine
 # --------------------------------------------------------------------------- #
-def evaluate(state, ablation_mode="full"):
+def evaluate(state, ablation_mode="full", cpu_rule="v3"):
     use_static, _, use_hooks, use_cpu, use_stratum, _ = ablation_flags(ablation_mode)
 
     over = sum(1 for c in state.cpu_samples if c > CPU_DELTA_THRESHOLD)
@@ -397,7 +432,10 @@ def evaluate(state, ablation_mode="full"):
     if state.window_cpu_breaches:
         single_window_hit = any(b >= SUSTAINED_MIN for b in state.window_cpu_breaches)
         cross_window_hit = sum(b >= PERSIST_WINDOW_MIN for b in state.window_cpu_breaches) >= PERSIST_WINDOWS_REQ
-        sustained_cpu = single_window_hit or cross_window_hit
+        if cpu_rule != "v3" and len(state.window_cpu_breaches) > 1:
+            sustained_cpu = cross_window_hit
+        else:
+            sustained_cpu = single_window_hit or cross_window_hit
     else:
         sustained_cpu = over >= SUSTAINED_MIN
 
@@ -406,6 +444,12 @@ def evaluate(state, ablation_mode="full"):
     l3_worker_score = W_WORKER if (state.worker and use_hooks) else 0
     l4_cpu_score = W_CPU if (sustained_cpu and use_cpu) else 0
     l5_stratum_score = W_STRATUM if (state.stratum and use_stratum) else 0
+
+    if l4_cpu_score and cpu_rule == "corroborated":
+        second_signal = (l1_score or l3_wasm_score or l3_worker_score or l5_stratum_score
+                         or (use_stratum and state.opaque_ws_count > 0))
+        if not second_signal:
+            l4_cpu_score = W_CPU_ALONE
 
     stratum = l5_stratum_score > 0
     score = l1_score + l3_wasm_score + l3_worker_score + l4_cpu_score + l5_stratum_score
@@ -518,7 +562,7 @@ def write_csv_rows(requested_path, headers, rows):
 
 def csv_row(url, label, mode, v, state, max_cpu, over, avg_heap, tool_rss, secs,
             error="", run_id="", ablation="full", duration=DEFAULT_DURATION,
-            windows=1, layers_evaluated=""):
+            windows=1, layers_evaluated="", warmup=0, cpu_rule="v3"):
     return [
         datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), url, label, mode,
         v.label if v else "ERROR", v.threat_type if v else "", v.score if v else "",
@@ -535,6 +579,7 @@ def csv_row(url, label, mode, v, state, max_cpu, over, avg_heap, tool_rss, secs,
         f"{state.js_heap_start_mb:.2f}" if state.heap_samples else "",
         f"{state.js_heap_end_mb:.2f}" if state.heap_samples else "",
         "|".join(state.stratum_methods), state.stratum_frame_count,
+        state.http_status or "", warmup, cpu_rule,
     ]
 
 
@@ -575,7 +620,8 @@ def print_verdict_summary(url, verdict, state, sustained, over, total_blocks,
 # --------------------------------------------------------------------------- #
 async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                     interactive=False, windows=1, ablation="full",
-                    run_id="run_01", output_csv=DEFAULT_CSV_FILE, trace_csv=None):
+                    run_id="run_01", output_csv=DEFAULT_CSV_FILE, trace_csv=None,
+                    warmup=0, cpu_rule="v3"):
     state = ScanState()
     use_static, use_sandbox, use_hooks, use_cpu, use_stratum, layers_evaluated = ablation_flags(ablation)
     windows = max(int(windows), 1)
@@ -600,9 +646,9 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                     ignore_https_errors=True,
                     user_agent=user_agent,
                 )
-                await run_static_source_scanning(req_ctx, url, state)
+                await run_static_source_scanning(req_ctx, url, state, strict=True)
                 tool_rss = tool_overhead() if psutil else ""
-                verdict, over, sustained = evaluate(state, ablation)
+                verdict, over, sustained = evaluate(state, ablation, cpu_rule)
                 elapsed = time.time() - started
                 print_verdict_summary(
                     url, verdict, state, sustained, over, 0,
@@ -612,6 +658,7 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                     url, label, mode, verdict, state, 0.0, 0, 0.0, tool_rss, elapsed,
                     run_id=run_id, ablation=ablation, duration=duration,
                     windows=windows, layers_evaluated=layers_evaluated,
+                    warmup=warmup, cpu_rule=cpu_rule,
                 )])
                 print()
                 return verdict.label
@@ -624,6 +671,7 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                     url, label, mode, None, state, 0.0, 0, 0.0, tool_rss, elapsed,
                     error=err, run_id=run_id, ablation=ablation, duration=duration,
                     windows=windows, layers_evaluated=layers_evaluated,
+                    warmup=warmup, cpu_rule=cpu_rule,
                 )])
                 print()
                 return "ERROR"
@@ -683,7 +731,9 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
 
             print(f"    [*] Navigating to target...")
             # "load", not "networkidle": miners keep sockets open so networkidle never fires
-            await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
+            response = await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
+            if response is not None:
+                check_http_status(response.status, state)
             print(f"    {CLR_GREEN}✔ Page loaded.{CLR_RESET}\n")
 
             # Some miners only trigger after basic user interaction
@@ -692,6 +742,10 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                 await page.mouse.wheel(0, 400)
             except Exception:
                 pass
+
+            if warmup:
+                print(f"    [*] Warm-up: letting page-load activity settle for {warmup}s (hooks and sockets stay active)...")
+                await asyncio.sleep(warmup)
 
             if use_cpu:
                 print(f"  {CLR_CYAN}[Layer 4/5] BEHAVIOURAL HARDWARE TRACKING ({windows} window(s) × {duration}s; renderer CPU incl. workers){CLR_RESET}")
@@ -738,7 +792,7 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
             avg_heap = sum(state.heap_samples) / len(state.heap_samples) if state.heap_samples else 0.0
             tool_rss = tool_overhead() if psutil else ""
 
-            verdict, over, sustained = evaluate(state, ablation)
+            verdict, over, sustained = evaluate(state, ablation, cpu_rule)
             elapsed = time.time() - started
             print_verdict_summary(
                 url, verdict, state, sustained, over, total_blocks,
@@ -749,6 +803,7 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                 url, label, mode, verdict, state, max_cpu, over, avg_heap,
                 tool_rss, elapsed, run_id=run_id, ablation=ablation,
                 duration=duration, windows=windows, layers_evaluated=layers_evaluated,
+                    warmup=warmup, cpu_rule=cpu_rule,
             )])
             if trace_csv and state.trace_rows:
                 write_csv_rows(trace_csv, TRACE_HEADERS, state.trace_rows)
@@ -769,6 +824,7 @@ async def audit_url(url, headless=True, duration=DEFAULT_DURATION, label="",
                 url, label, mode, None, state, max_cpu, over, avg_heap,
                 tool_rss, elapsed, error=err, run_id=run_id, ablation=ablation,
                 duration=duration, windows=windows, layers_evaluated=layers_evaluated,
+                    warmup=warmup, cpu_rule=cpu_rule,
             )])
             if trace_csv and state.trace_rows:
                 write_csv_rows(trace_csv, TRACE_HEADERS, state.trace_rows)
@@ -799,7 +855,7 @@ def read_batch_file(path):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ACDS-CLI v3: Multilayered Deterministic Anti-Cryptojacking Detection Framework"
+        description="ACDS-CLI v3.1: Multilayered Deterministic Anti-Cryptojacking Detection Framework"
     )
     parser.add_argument("url", nargs="?", help="Target URL to evaluate (positional).")
     parser.add_argument("--url", dest="url_opt", metavar="URL", help="Target URL to evaluate (flag alias).")
@@ -819,6 +875,10 @@ def main():
                         help=f"Audit CSV output path (default: {DEFAULT_CSV_FILE}).")
     parser.add_argument("--trace-csv", metavar="FILE", default=None,
                         help="Optional per-second CPU/Heap trace CSV for spike & delay plots.")
+    parser.add_argument("--warmup", type=int, default=0,
+                        help="Seconds to wait after page load before CPU sampling (default: 0).")
+    parser.add_argument("--cpu-rule", choices=CPU_RULE_CHOICES, default="v3",
+                        help="Sustained-CPU rule (default: v3; persistent/corroborated need --windows 2 or more).")
     parser.add_argument("--no-prompt", action="store_true", help="Never wait for keyboard input.")
     args = parser.parse_args()
 
@@ -840,6 +900,8 @@ def main():
         run_id=args.run_id,
         output_csv=args.output,
         trace_csv=args.trace_csv,
+        warmup=max(args.warmup, 0),
+        cpu_rule=args.cpu_rule,
     )
 
     if args.batch:
